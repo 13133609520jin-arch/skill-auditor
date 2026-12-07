@@ -18,6 +18,10 @@ classifiers = [
 
 [project.scripts]
 skill-auditor = "skill_auditor.cli:main"
+skill-auditor-mcp = "skill_auditor.mcp_server:main"
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2,<2"]
 
 [tool.setuptools]
 packages = ["skill_auditor"]

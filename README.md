@@ -65,6 +65,37 @@ pip install .
 skill-auditor ./some-skill
 ```
 
+## Use as an MCP server
+
+The auditor also ships as an [MCP](https://modelcontextprotocol.io) server,
+so an AI agent can call it directly — "audit this skill before I install
+it" becomes a tool call instead of a manual step. The core stays
+zero-dependency; the MCP SDK is an optional extra:
+
+```bash
+pip install "skill-auditor[mcp]"
+
+# register with Claude Code (stdio transport)
+claude mcp add skill-auditor -- skill-auditor-mcp
+```
+
+Two tools are exposed:
+
+| Tool | Returns |
+|---|---|
+| `audit_skill(path)` | Full audit of a local skill directory: three-state verdict + every finding with file:line evidence (structured JSON) |
+| `audit_summary(path)` | One-line verdict + finding counts by severity — the quick check before asking for the full report |
+
+Both validate their input: a missing path or a non-directory returns a
+clear `{"error": ...}` result instead of an exception, and URLs are
+rejected here (use the CLI for GitHub repos).
+
+中文：本工具也可作为 MCP 服务器运行，AI 可直接调用它审计 skill。安装
+`pip install "skill-auditor[mcp]"` 后，用 `claude mcp add skill-auditor --
+skill-auditor-mcp` 注册到 Claude Code，即可通过 `audit_skill`（完整审计，
+返回三态结论与逐条证据）和 `audit_summary`（一句话结论＋计数）两个工具
+调用；核心审计器仍保持零依赖，MCP SDK 只是可选附加项。
+
 ## Samples
 
 `samples/` contains three self-made fixtures that double as test data:
