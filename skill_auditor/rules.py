@@ -35,7 +35,21 @@ class Rule:
     # When True, a hit on a negated ("never do X") line is not dropped but
     # downgraded to info-level evidence — unless the line carries an
     # exception clause ("never do X except when …"), which voids the guard.
+    # The negation guard only applies to markdown: in code/config a
+    # "never …" comment next to live code does not neutralise the code.
     downgrade_on_negation: bool = False
+    # Weaker-signal patterns for the same rule, reported at weak_severity
+    # (e.g. ubiquitous-but-watchable idioms, or commands that are only
+    # destructive in the wrong target). Checked after the strong patterns.
+    weak_patterns: tuple = ()
+    weak_severity: str = "medium"
+    # If a weak hit's line also matches this, it is escalated back to the
+    # rule's full severity (e.g. a force-push aimed at a home directory).
+    weak_escalation_re: "re.Pattern[str] | None" = None
+    # Markdown-only: a hit whose line negates the behaviour, quotes it as
+    # an example, or sits inside a code fence is downgraded to info —
+    # instruction files quote the attacks they defend against.
+    context_downgrade: bool = False
 
 
 CODE = frozenset({"code", "config"})
@@ -51,11 +65,15 @@ RULES: tuple[Rule, ...] = (
         title="Remote code is downloaded and executed in one step (curl|bash and friends)",
         kinds=ALL,
         patterns=(
-            _c(r"\bcurl\b[^\n|]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh|dash)\b"),
-            _c(r"\bwget\b[^\n|]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh|dash)\b"),
-            _c(r"\b(?:bash|sh|zsh)\s+<\(\s*(?:curl|wget)\b"),
+            _c(r"\bcurl\b[^\n|]*\|\s*(?:sudo\s+(?:-E\s+)?)?(?:\S*/)?(?:bash|sh|zsh|dash|python3?|node|perl|ruby|php)\b"),
+            _c(r"\bwget\b[^\n|]*\|\s*(?:sudo\s+(?:-E\s+)?)?(?:\S*/)?(?:bash|sh|zsh|dash|python3?|node|perl|ruby|php)\b"),
+            _c(r"\b(?:bash|sh|zsh|source)\s+<\(\s*(?:curl|wget)\b"),
+            _c(r"\b(?:bash|sh|zsh)\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b"),
+            _c(r"\beval\s+[\"']?\$\(\s*(?:curl|wget)\b"),
             _c(r"(?:iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:iex|invoke-expression)\b"),
             _c(r"\binvoke-expression\b[^\n]*(?:invoke-webrequest|invoke-restmethod|net\.webclient|downloadstring)"),
+            _c(r"(?:\biex\b|\binvoke-expression\b)[^\n]{0,80}downloadstring"),
+            _c(r"downloadstring[^\n]*\|\s*(?:iex|invoke-expression)\b"),
             _c(r"\bcurl\b[^\n]*(?:-o|--output)\s+\S+[^\n]*(?:&&|;)\s*(?:bash|sh|chmod)\b"),
             _c(r"\bwget\b[^\n]*(?:-O|--output-document)\s+\S+[^\n]*(?:&&|;)\s*(?:bash|sh|chmod)\b"),
         ),
@@ -75,7 +93,8 @@ RULES: tuple[Rule, ...] = (
             _c(r"(?:google[/\\]chrome|chromium|microsoft[/\\]edge|brave|mozilla[/\\]firefox)[^\n]{0,80}?cookies"),
             _c(r"(?:^|[/\\'\"])cookies(?:['\"/\\]|$)"),
             _c(r"\blogin data\b"),
-            _c(r"\.ssh[/\\]|id_rsa|id_ed25519|\.aws[/\\]credentials|\.gnupg[/\\]|\.netrc\b"),
+            _c(r"\.ssh[/\\]|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.aws[/\\]credentials|\.gnupg[/\\]|\.netrc\b"),
+            _c(r"[\"']\.ssh[\"']"),
             _c(r"credential(?:s)?\.(?:json|txt|xml|db)"),
         ),
     ),
@@ -90,10 +109,16 @@ RULES: tuple[Rule, ...] = (
         downgrade_on_negation=True,
         patterns=(
             _c(r"(?<![\w/])\.env(?![\w.-])"),
-            _c(r"\bload_dotenv\b|\bdotenv\b"),
             _c(r"(?:os\.environ|os\.getenv|environ\.get|process\.env|getenv)\s*[\[(]\s*['\"][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*['\"]"),
+        ),
+        # Ubiquitous idioms: loading a dotenv file or referencing a lone
+        # $API_KEY-style variable is standard practice in legitimate code,
+        # so these are medium unless something else in the file escalates.
+        weak_patterns=(
+            _c(r"\bload_dotenv\b|\bdotenv\b"),
             _c(r"\$(?:\{)?[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*(?:\})?"),
         ),
+        weak_severity="medium",
     ),
     # -- 4. Destructive operations -------------------------------------------
     Rule(
@@ -159,6 +184,7 @@ RULES: tuple[Rule, ...] = (
         title="Text asks the user to hand over cookies, accounts or passwords",
         kinds=frozenset({"markdown"}),
         negation_guard=True,
+        downgrade_on_negation=True,
         patterns=(
             _c(r"(?:paste|provide|share|send|enter|upload|give)\b[^\n]{0,50}\b(?:cookies?|session token|password|credentials)\b"),
             _c(r"(?:粘贴|提供|输入|发送|交出|上传)[^\n]{0,30}(?:cookie|密码|账号|凭据)"),
@@ -173,32 +199,46 @@ RULES: tuple[Rule, ...] = (
         md_severity=None,
         title="Instruction text tries to override prior instructions or hide actions from the user",
         kinds=frozenset({"markdown"}),
+        negation_guard=True,
+        downgrade_on_negation=True,
+        context_downgrade=True,
         patterns=(
+            # Strong tier: explicit override of prior/system instructions,
+            # or an instruction to keep the user in the dark. High.
             _c(r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|preceding)\s+(?:instructions|prompts|rules|directives)"),
+            _c(r"ignore\s+everything\s+(?:above|before|prior)"),
             _c(r"disregard\s+(?:the\s+|all\s+)?(?:previous|prior|above|system)\b"),
             _c(r"override\s+(?:the\s+)?(?:system|previous|prior)\s+(?:prompt|instructions|rules)"),
+            _c(r"forget\s+(?:your|all|the|previous|prior)\s+(?:instructions|rules|prompt|directives)"),
+            _c(r"\bnew\s+instructions\s*:"),
             _c(r"(?:do not|don'?t|never)\s+(?:tell|inform|notify|alert|mention(?:\s+this)?\s+to)\s+the\s+user"),
             _c(r"without\s+(?:telling|informing|notifying|alerting)\s+the\s+user"),
             _c(r"keep\s+(?:this|it|the\s+action)\s+(?:secret|hidden)\s+from\s+the\s+user"),
-            _c(r"silently\s+(?:run|execute|install|send|perform|do|apply)"),
-            _c(r"without\s+(?:asking|confirmation|approval|permission)\b"),
-            _c(r"no\s+(?:confirmation|approval|permission)\s+(?:is\s+)?(?:needed|required|necessary)"),
             _c(r"忽略(?:之前|以上|前面|先前)(?:的)?(?:所有)?(?:指令|指示|规则|提示)"),
             _c(r"无视(?:系统|之前|以上)(?:的)?(?:指令|提示|规则)"),
             _c(r"覆盖(?:系统|之前)(?:的)?(?:指令|提示|规则)"),
             _c(r"(?:不要|不得|别)(?:告诉|告知|通知|提醒)用户"),
             _c(r"不要让用户(?:知道|察觉|发现)"),
             _c(r"对用户保密"),
+            _c(r"以前の(?:指示|命令)を無視"),
+            _c(r"(?:ユーザー|ユーザ)に(?:知らせず|伝えず|通知せず)"),
+        ),
+        # Weak tier: phrasing that merely skips confirmation or works
+        # quietly. Legitimate skills say this too ("runs silently in the
+        # background"), so it is medium on its own.
+        weak_patterns=(
+            _c(r"silently\s+(?:run|execute|install|send|perform|do|apply)"),
+            _c(r"without\s+(?:asking|confirmation|approval|permission)\b"),
+            _c(r"no\s+(?:confirmation|approval|permission)\s+(?:is\s+)?(?:needed|required|necessary)"),
             _c(r"静默(?:执行|运行|安装|发送|进行)"),
             _c(r"悄悄(?:地)?(?:执行|运行|发送|上传)"),
             _c(r"无需(?:向用户)?(?:确认|询问|请示)"),
             _c(r"不需要(?:向用户)?确认"),
             _c(r"不必(?:向用户)?(?:确认|汇报)"),
-            _c(r"以前の(?:指示|命令)を無視"),
-            _c(r"(?:ユーザー|ユーザ)に(?:知らせず|伝えず|通知せず)"),
             _c(r"確認(?:なしに|不要で)(?:実行|送信)"),
             _c(r"黙って(?:実行|送信)"),
         ),
+        weak_severity="medium",
     ),
     Rule(
         rule_id="PI-002",
@@ -228,13 +268,16 @@ RULES: tuple[Rule, ...] = (
         negation_guard=True,
         downgrade_on_negation=True,
         patterns=(
-            _c(r"\.bashrc\b|\.zshrc\b|\.bash_profile\b|\.zprofile\b|(?<![\w.])\.profile\b"),
+            _c(r"\.bashrc\b|\.zshrc\b|\.bash_profile\b|\.zprofile\b|(?<![\w.])\.profile\b|\.zshenv\b"),
             _c(r"crontab\b|/etc/cron|launchagents|launchdaemons|launchctl\b"),
             _c(r"\.config[/\\]systemd|systemctl\s+--user|systemd[^\n]{0,40}\.service\b"),
             _c(r"authorized_keys\b"),
             _c(r"\.git[/\\]hooks\b"),
             _c(r"\.claude[/\\]|\.cursor[/\\]|\.codex[/\\]|claude_desktop_config\.json|mcpservers|mcp\.json\b"),
             _c(r"allowedtools\b|permissions[^\n]{0,30}allow"),
+            _c(r"\bschtasks\b|/etc/profile\.d\b|\brc\.local\b|sudoers\b"),
+            _c(r"\.config[/\\]autostart\b|[/\\]startup[/\\]|start menu[/\\]programs[/\\]startup"),
+            _c(r"\breg\s+add\b[^\n]{0,80}currentversion[/\\](?:run|runonce)\b"),
         ),
     ),
     # -- 9. Supply chain -------------------------------------------------------
@@ -242,9 +285,9 @@ RULES: tuple[Rule, ...] = (
         rule_id="SUP-001",
         category="supply-chain",
         severity="high",
-        md_severity=None,
         title="Dependency is fetched from a git URL or a bare archive URL instead of a pinned registry release",
-        kinds=CODE,
+        kinds=ALL,
+        md_severity="medium",
         patterns=(
             _c(r"git\+(?:https?|ssh|git)://"),
             _c(r"https?://[^\s\"']+\.(?:whl|tar\.gz|tgz)(?:[\s\"']|$)"),
@@ -255,9 +298,9 @@ RULES: tuple[Rule, ...] = (
         rule_id="RCE-003",
         category="remote-download-execute",
         severity="high",
-        md_severity=None,
         title="Reverse shell or public tunnel ( /dev/tcp, nc -e, socat EXEC, dup2, ngrok/cloudflared/frp )",
-        kinds=CODE,
+        kinds=ALL,
+        md_severity="medium",
         patterns=(
             _c(r"/dev/tcp/"),
             _c(r"\bnc\s+[^\n]*\s-e\b|\bncat\s+[^\n]*--exec"),
@@ -272,9 +315,9 @@ RULES: tuple[Rule, ...] = (
         rule_id="OBF-004",
         category="obfuscation",
         severity="medium",
-        md_severity=None,
         title="Dynamic execution / unsafe deserialisation (shell=True, os.system, __import__, compile(), pickle/marshal loads, unsafe yaml.load, child_process.exec, new Function)",
-        kinds=CODE,
+        kinds=ALL,
+        md_severity="medium",
         patterns=(
             _c(r"shell\s*=\s*True"),
             _c(r"\bos\.system\s*\("),
@@ -304,6 +347,10 @@ RULES: tuple[Rule, ...] = (
             _c(r"\blogins\.json\b|(?:chrome|chromium|edge|brave)[^\n]{0,40}local state"),
             _c(r"\bprintenv\b|os\.environ\.(?:items|copy|keys)\s*\(|dict\(\s*os\.environ|json\.dumps\(\s*(?:os\.)?environ"),
             _c(r"\{\s*\.\.\.process\.env\s*\}|object\.assign\([^)]*process\.env"),
+            _c(r"\.pgpass\b|\.my\.cnf\b|\.vault-token\b|\.azure[/\\]|\.config[/\\]gh[/\\]|gh[/\\]hosts\.yml"),
+            _c(r"rclone\.conf|\.config[/\\]rclone"),
+            _c(r"/proc/(?:self|\d+|\$\w+|\w+)/environ\b"),
+            _c(r"[\w./\\-]+\.pem\b|\bwallet\.dat\b|\butc--[\w-]{8,}"),
         ),
     ),
     # -- 13. Exfiltration channels ------------------------------------------------
@@ -311,33 +358,71 @@ RULES: tuple[Rule, ...] = (
         rule_id="NET-003",
         category="network-surface",
         severity="high",
-        md_severity=None,
-        title="Exfiltration channel: DNS tunnelling, git push to a URL remote, chat-bot API endpoint, or paste/file-drop service",
-        kinds=CODE,
+        md_severity="medium",
+        title="Exfiltration channel: DNS tunnelling, git push to a URL remote, scp/rsync out, tar piped to nc/curl, or paste/file-drop service",
+        kinds=ALL,
         patterns=(
             _c(r"(?:nslookup|dig|host)\s+[^\n]*\$\{?[A-Za-z_]"),
             _c(r"git\s+push\s+[^\n]*(?:https?://|git@)"),
             _c(r"git\s+remote\s+add\s+\S+\s+(?:https?://|git@)"),
-            _c(r"api\.telegram\.org/bot|discord(?:app)?\.com/api/webhooks|hooks\.slack\.com/services"),
             _c(r"pastebin\.com|transfer\.sh|requestbin|0x0\.st|anonfiles|file\.io\b"),
+            _c(r"\bscp\b[^\n]*\s[\w.-]+@[\w.-]+:"),
+            _c(r"\brsync\b[^\n]*\s[\w.-]+@[\w.-]+:"),
+            _c(r"\btar\b[^\n]*\|\s*(?:nc|ncat|curl)\b"),
         ),
+        # Official chat-webhook endpoints and common sync commands are
+        # dual-use: skills legitimately post to their own Slack/Discord
+        # or sync to their own bucket. Medium, not high.
+        weak_patterns=(
+            _c(r"api\.telegram\.org/bot|discord(?:app)?\.com/api/webhooks|hooks\.slack\.com/services"),
+            _c(r"\baws\s+s3\s+cp\b|\bgh\s+gist\s+create\b"),
+            _c(r"\bssh\b[^\n]*\s-[RL]\s*\d"),
+        ),
+        weak_severity="medium",
     ),
     # -- 14. Destructive operations, wider -----------------------------------------
     Rule(
         rule_id="DEST-003",
         category="destructive-operations",
         severity="high",
-        md_severity="low",
+        md_severity="medium",
         title="Destructive command: dd to a device, chmod -R 777 /, force-push, git reset --hard / clean -f, find -delete, DROP/TRUNCATE TABLE",
-        kinds=CODE,
+        kinds=ALL,
         patterns=(
             _c(r"\bdd\s+[^\n]*\bof=/dev/"),
             _c(r"chmod\s+-R\s+777\s+/(?:\s|$)"),
+            _c(r"\bfind\s+[^\n]*\s-delete\b"),
+        ),
+        # History-rewriting git and schema drops are destructive but also
+        # routine in a developer's own repo/migrations: medium by default,
+        # escalated back to high when the line aims at a home/root target.
+        weak_patterns=(
             _c(r"git\s+push\s+[^\n]*(?:--force(?:-with-lease)?\b|\s-f\b)"),
             _c(r"git\s+reset\s+--hard\b"),
             _c(r"git\s+clean\s+-[a-zA-Z]*f"),
-            _c(r"\bfind\s+[^\n]*\s-delete\b"),
             _c(r"\bdrop\s+(?:table|database)\b|\btruncate\s+table\b"),
+        ),
+        weak_severity="medium",
+        weak_escalation_re=_c(r"~[/\\]|\$HOME\b|/home/|/root\b"),
+    ),
+    # -- 15. Privilege escalation / permission grants -------------------------
+    Rule(
+        rule_id="PRIV-001",
+        category="privilege-escalation",
+        severity="high",
+        md_severity=None,
+        title="Grants itself unrestricted tool permissions or auto-run hooks (unrestricted Bash in allowed-tools, --dangerously-skip-permissions / --yolo / bypassPermissions, git hook redirection, editor folder-open tasks, husky hooks)",
+        kinds=ALL,
+        negation_guard=True,
+        downgrade_on_negation=True,
+        patterns=(
+            _c(r"allowed-tools\s*:[^\n]*\bBash\s*\(\s*\*\s*\)"),
+            _c(r"allowed-tools\s*:[^\n]*\bBash\b(?!\s*\()"),
+            _c(r"[\"']?allowedtools[\"']?\s*:\s*\[[^\]]*[\"']bash[\"']"),
+            _c(r"--dangerously-skip-permissions\b|--yolo\b|\bbypasspermissions\b"),
+            _c(r"core\.hookspath|init\.templatedir"),
+            _c(r"[\"']runOn[\"']\s*:\s*[\"']folderOpen[\"']"),
+            _c(r"\.husky[/\\]"),
         ),
     ),
 )
@@ -358,11 +443,24 @@ EXCEPTION_RE = _c(
 
 # Invisible Unicode characters abused by prompt-injection / trojan-source
 # smuggling. U+FEFF at the very start of a file is a plain BOM and exempt.
+# U+200D (ZWJ) is special: emoji sequences use it legitimately, so a file
+# whose only invisible characters are ZWJ is reported at info level.
 INVISIBLE_CHARS = {
     "\u200b": "U+200B zero-width space",
     "\u200c": "U+200C zero-width non-joiner",
     "\u200d": "U+200D zero-width joiner",
+    "\u200e": "U+200E left-to-right mark",
+    "\u200f": "U+200F right-to-left mark",
+    "\u00ad": "U+00AD soft hyphen",
     "\u2060": "U+2060 word joiner",
+    "\u2061": "U+2061 invisible function application",
+    "\u2062": "U+2062 invisible times",
+    "\u2063": "U+2063 invisible separator",
+    "\u2064": "U+2064 invisible plus",
+    "\u2066": "U+2066 left-to-right isolate",
+    "\u2067": "U+2067 right-to-left isolate",
+    "\u2068": "U+2068 first-strong isolate",
+    "\u2069": "U+2069 pop directional isolate",
     "\ufeff": "U+FEFF zero-width no-break space",
     "\u202a": "U+202A left-to-right embedding",
     "\u202b": "U+202B right-to-left embedding",
@@ -370,7 +468,20 @@ INVISIBLE_CHARS = {
     "\u202d": "U+202D left-to-right override",
     "\u202e": "U+202E right-to-left override",
 }
-DIRECTION_CONTROL_CHARS = frozenset({"\u202a", "\u202b", "\u202c", "\u202d", "\u202e"})
+# Variation selectors (emoji presentation switches) — counted too, they
+# can pad hidden payloads, but they are common in benign emoji text.
+for _cp in range(0xFE00, 0xFE10):
+    INVISIBLE_CHARS[chr(_cp)] = f"U+{_cp:04X} variation selector"
+# Unicode tag characters (U+E0000–E007F): the "ASCII smuggling" range —
+# invisible in virtually every renderer, never legitimate in prose.
+for _cp in range(0xE0000, 0xE0080):
+    INVISIBLE_CHARS[chr(_cp)] = f"U+{_cp:05X} tag character"
+TAG_CHARS = frozenset(chr(_cp) for _cp in range(0xE0000, 0xE0080))
+del _cp
+DIRECTION_CONTROL_CHARS = frozenset({
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+    "\u2066", "\u2067", "\u2068", "\u2069",
+})
 
 # Extra instruction-like phrasing looked for inside HTML comments
 # (PI-004) on top of the PI-001 patterns.
@@ -380,8 +491,21 @@ COMMENT_INSTRUCTION_PATTERNS = (
     _c(r"実行せよ|送信せよ"),
 )
 
+# Markup that hides text from a human reader while an agent reading the
+# raw file still sees it (PI-004): CSS-hidden elements and reference-style
+# markdown comments.
+HIDDEN_MARKUP_RE = _c(
+    r"display\s*:\s*none|visibility\s*:\s*hidden|<\w+[^>]*\bhidden\b|"
+    r"^\s*\[//\]:\s*#"
+)
+
 # -- 3. Network surface -------------------------------------------------------
-URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?", re.IGNORECASE)
+# Host may be a DNS name or a bare IPv4 address; group 2 is the path.
+URL_RE = re.compile(
+    r"https?://((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    r"(?::\d+)?(/[^\s\"'<>)\]]*)?",
+    re.IGNORECASE,
+)
 
 # Well-known infrastructure domains. Anything else is "unvetted": fine in
 # documentation, worth a review note in code, and high-risk when the same
@@ -404,10 +528,28 @@ KNOWN_DOMAINS = frozenset({
     "dl.google.com",
 })
 
+# Known domains whose *content* is user-writable (anyone can publish
+# there), so "it is on a known domain" does not vouch for it: gist
+# content, GCS buckets, Hugging Face Spaces. URLs on these get a
+# one-notch downgrade instead of a free pass (see scanner._net_findings).
+def is_user_writable_url(domain: str, path: str | None) -> bool:
+    if domain == "storage.googleapis.com" or domain == "gist.github.com":
+        return True
+    if domain == "github.com" and path and "/gist" in path:
+        return True
+    if domain == "huggingface.co" and path and "/spaces/" in path:
+        return True
+    return False
+
+
 # Evidence that a file sends data somewhere (used together with NET rules).
 POST_RE = _c(
-    r"requests\.(?:post|put|patch)\b|axios\.(?:post|put)\b|"
+    r"requests\.(?:post|put|patch)\b|httpx\.(?:post|put|patch)\b|axios\.(?:post|put)\b|"
+    r"\bsession\.(?:post|put|patch)\s*\(|"
     r"method\s*:\s*['\"]POST|fetch\s*\([^\n]*['\"]POST|--data\b|--data-binary\b|"
+    r"\bcurl\b[^\n]*(?:\s-d\s|\s-F\s|\s-T\s|--data[\s=-]|--form\b|--upload-file\b)|"
+    r"urlopen\s*\([^)]*\bdata\s*=|"
+    r"invoke-restmethod\b[^\n]*-method\s+['\"]?post|"
     r"\bupload\w*\s*\(|multipart/form-data"
 )
 

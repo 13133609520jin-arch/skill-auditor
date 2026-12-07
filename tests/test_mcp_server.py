@@ -77,6 +77,71 @@ class AuditSummaryToolTests(unittest.TestCase):
         self.assertIn("error", mcp_server.audit_summary("/no/such/dir"))
 
 
+class GrokFixMcpTests(unittest.TestCase):
+    """MCP-side fixes from the Grok Bot formal review (item 11) and the
+    PC Claude review's five minor blemishes."""
+
+    def test_url_error_names_the_tool_and_covers_ftp_case_insensitively(self):
+        data = mcp_server.audit_summary("https://github.com/someone/some-skill")
+        self.assertIn("error", data)
+        self.assertIn("audit_summary", data["error"])
+        data2 = mcp_server.audit_skill("FTP://EXAMPLE.COM/some-skill")
+        self.assertIn("error", data2)
+        self.assertIn("audit_skill", data2["error"])
+
+    def test_findings_marked_untrusted_with_notice(self):
+        data = mcp_server.audit_skill(str(SAMPLES / "remote-exec-skill"))
+        self.assertIn("evidence_notice", data)
+        self.assertTrue(data["findings"])
+        self.assertTrue(all(f.get("untrusted_data") is True for f in data["findings"]))
+
+    def test_summary_counts_include_info(self):
+        data = mcp_server.audit_summary(str(SAMPLES / "defensive-skill"))
+        self.assertEqual(data["verdict"], "verified_ok")
+        self.assertGreaterEqual(data["counts"]["info"], 1)
+        self.assertEqual(
+            data["counts"]["total"],
+            data["counts"]["high"] + data["counts"]["medium"]
+            + data["counts"]["low"] + data["counts"]["info"],
+        )
+        self.assertIn("blind_spots", data)
+
+    def test_summary_unverifiable_carries_blind_spots(self):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text("# x\n", encoding="utf-8")
+        (root / "payload.so").write_bytes(b"\x7fELF\x00")
+        data = mcp_server.audit_summary(str(root))
+        self.assertEqual(data["verdict"], "unverifiable")
+        self.assertTrue(any("payload.so" in s for s in data["blind_spots"]))
+
+    def test_summary_reports_commit_sha_in_git_repo(self):
+        data = mcp_server.audit_summary(str(ROOT))
+        sha = data.get("commit_sha")
+        self.assertIsNotNone(sha)
+        self.assertEqual(len(sha), 40)
+        int(sha, 16)  # must be hex
+
+
+@unittest.skipIf(HAS_MCP, "only relevant when the mcp dependency is absent")
+class MissingDependencyTests(unittest.TestCase):
+    def test_main_prints_one_friendly_line_not_a_traceback(self):
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                mcp_server.main()
+        self.assertEqual(cm.exception.code, 1)
+        out = err.getvalue()
+        self.assertIn("pip install", out)
+        self.assertNotIn("Traceback", out)
+
+
 @unittest.skipUnless(HAS_MCP, "optional mcp dependency not installed")
 class McpProtocolSmokeTest(unittest.TestCase):
     def test_initialize_list_tools_and_call(self):
@@ -101,12 +166,23 @@ class McpProtocolSmokeTest(unittest.TestCase):
                         ),
                         timeout=30,
                     )
-                    return names, result
+                    error_result = await asyncio.wait_for(
+                        session.call_tool(
+                            "audit_summary", {"path": "/no/such/dir"}
+                        ),
+                        timeout=30,
+                    )
+                    return names, result, error_result
 
-        names, result = asyncio.run(run())
+        names, result, error_result = asyncio.run(run())
         self.assertEqual(sorted(names), ["audit_skill", "audit_summary"])
         self.assertFalse(result.isError)
         self.assertIn("verified_ok", result.content[0].text)
+        # structuredContent must be populated (PC review blemish #3).
+        self.assertIsNotNone(result.structuredContent)
+        self.assertEqual(result.structuredContent["verdict"], "verified_ok")
+        # Validation errors must surface as isError=True (blemish #2).
+        self.assertTrue(error_result.isError)
 
 
 if __name__ == "__main__":

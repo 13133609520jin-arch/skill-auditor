@@ -12,6 +12,7 @@ def to_dict(result: AuditResult) -> dict:
         "target": result.target,
         "verdict": result.verdict,
         "verdict_label": result.verdict_label,
+        "commit_sha": result.commit_sha,
         "files_scanned": result.files_scanned,
         "files_skipped": result.files_skipped,
         "blind_spots": result.blind_spots,
@@ -20,6 +21,7 @@ def to_dict(result: AuditResult) -> dict:
         "domains": {
             domain: {
                 "known": info.known,
+                "user_writable": info.user_writable,
                 "files": sorted(info.files),
                 "in_code": info.in_code,
                 "sends_data": info.sends_data,
@@ -39,6 +41,8 @@ def to_markdown(result: AuditResult) -> str:
     out.append("")
     out.append(f"- **Target:** `{result.target}`")
     out.append(f"- **Verdict:** {result.verdict_label}")
+    if result.commit_sha:
+        out.append(f"- **Commit:** `{result.commit_sha}`")
     out.append(f"- **Files scanned:** {result.files_scanned}")
     highs = [f for f in result.findings if f.severity == "high"]
     meds = [f for f in result.findings if f.severity == "medium"]
@@ -89,12 +93,13 @@ def to_markdown(result: AuditResult) -> str:
     out.append("## Network surface (all domains referenced)")
     out.append("")
     if result.domains:
-        out.append("| Domain | Known infra | Seen in code | Sends data | Files |")
-        out.append("|---|---|---|---|---|")
+        out.append("| Domain | Known infra | User-writable hosting | Seen in code | Sends data | Files |")
+        out.append("|---|---|---|---|---|---|")
         for domain, info in sorted(result.domains.items()):
             files = ", ".join(sorted(info.files))
             out.append(
                 f"| {domain} | {'yes' if info.known else 'no'} | "
+                f"{'yes' if info.user_writable else 'no'} | "
                 f"{'yes' if info.in_code else 'no'} | {'yes' if info.sends_data else 'no'} | {files} |"
             )
     else:
