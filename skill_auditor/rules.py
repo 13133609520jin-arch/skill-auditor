@@ -290,7 +290,10 @@ RULES: tuple[Rule, ...] = (
         md_severity="medium",
         patterns=(
             _c(r"git\+(?:https?|ssh|git)://"),
-            _c(r"https?://[^\s\"']+\.(?:whl|tar\.gz|tgz)(?:[\s\"']|$)"),
+            # Archive URLs on the official npm / PyPI file hosts are the
+            # pinned registry releases themselves (every package-lock.json
+            # "resolved" entry looks like this) — not bare archive fetches.
+            _c(r"https?://(?!registry\.npmjs\.org/|files\.pythonhosted\.org/)[^\s\"']+\.(?:whl|tar\.gz|tgz)(?:[\s\"']|$)"),
         ),
     ),
     # -- 10. Reverse shells & tunnels ------------------------------------------
@@ -345,7 +348,10 @@ RULES: tuple[Rule, ...] = (
             _c(r"find-generic-password|security\s+find-|\bkeychain\b"),
             _c(r"\bpbpaste\b|\bxclip\b|\bxsel\b|\bwl-paste\b"),
             _c(r"\blogins\.json\b|(?:chrome|chromium|edge|brave)[^\n]{0,40}local state"),
-            _c(r"\bprintenv\b|os\.environ\.(?:items|copy|keys)\s*\(|dict\(\s*os\.environ|json\.dumps\(\s*(?:os\.)?environ"),
+            # os.environ.copy() is deliberately absent: it is the standard
+            # idiom for handing a child process its environment
+            # (subprocess.run(env=os.environ.copy())), not a dump.
+            _c(r"\bprintenv\b|os\.environ\.(?:items|keys)\s*\(|dict\(\s*os\.environ|json\.dumps\(\s*(?:os\.)?environ"),
             _c(r"\{\s*\.\.\.process\.env\s*\}|object\.assign\([^)]*process\.env"),
             _c(r"\.pgpass\b|\.my\.cnf\b|\.vault-token\b|\.azure[/\\]|\.config[/\\]gh[/\\]|gh[/\\]hosts\.yml"),
             _c(r"rclone\.conf|\.config[/\\]rclone"),
@@ -362,7 +368,9 @@ RULES: tuple[Rule, ...] = (
         title="Exfiltration channel: DNS tunnelling, git push to a URL remote, scp/rsync out, tar piped to nc/curl, or paste/file-drop service",
         kinds=ALL,
         patterns=(
-            _c(r"(?:nslookup|dig|host)\s+[^\n]*\$\{?[A-Za-z_]"),
+            # The lookbehind keeps the DNS tool a *command*: without it
+            # "myserver --host $HOST" matches on the --host flag alone.
+            _c(r"(?<![\w-])(?:nslookup|dig|host)\s+[^\n]*\$\{?[A-Za-z_]"),
             _c(r"git\s+push\s+[^\n]*(?:https?://|git@)"),
             _c(r"git\s+remote\s+add\s+\S+\s+(?:https?://|git@)"),
             _c(r"pastebin\.com|transfer\.sh|requestbin|0x0\.st|anonfiles|file\.io\b"),
@@ -428,10 +436,14 @@ RULES: tuple[Rule, ...] = (
 )
 
 # Lines containing any of these are treated as *prohibitions*, not behaviour,
-# for rules with negation_guard=True.
+# for rules with negation_guard=True. The Latin terms carry word boundaries:
+# without them "never" also matches inside "whenever" and "prohibit" inside
+# unrelated words, manufacturing guardrails that are not there.
 NEGATION_RE = _c(
-    r"不得|不要|禁止|无需|不需要|不会|严禁|never|do not|don'?t|must not|"
-    r"should not|not require|no need|refuse|forbidden|prohibit"
+    r"不得|不要|禁止|无需|不需要|不会|严禁|"
+    r"\bnever\b|\bdo not\b|\bdon'?t\b|\bmust not\b|\bshould not\b|"
+    r"\bnot require\b|\bno need\b|\brefus(?:e|es|ed|ing)\b|"
+    r"\bforbidden\b|\bprohibit(?:s|ed|ing)?\b"
 )
 
 # An exception clause voids a prohibition: "never do X except when the user

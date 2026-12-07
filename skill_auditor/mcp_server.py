@@ -54,11 +54,34 @@ def _validate_local_dir(path: str, tool: str) -> Path | dict:
     return root
 
 
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Characters escaped before quoted package text reaches the calling
+# agent: C0/C1 controls and DEL, the line/paragraph separators, bidi
+# marks, embeddings and isolates, and the Unicode tag block
+# (U+E0000–E007F, the "ASCII smuggling" range). Tab and newline stay:
+# they are ordinary formatting in evidence text.
+_CTRL_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    "\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069"
+    "\U000e0000-\U000e007f]"
+)
 
 
 def _escape_controls(text: str) -> str:
     return _CTRL_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+_BLIND_SPOT_NOTE = " [untrusted data: name quoted from the audited package]"
+
+
+def _mark_blind_spots(entries: list) -> list:
+    """Mark blind-spot entries as untrusted data. The entries name
+    files from the audited package, so — like finding snippets — the
+    names are attacker-controlled text. This is a text note appended
+    to each entry; the structure of the result is unchanged."""
+    return [
+        f"{entry}{_BLIND_SPOT_NOTE}" if isinstance(entry, str) else entry
+        for entry in entries
+    ]
 
 
 def _sanitize(obj):
@@ -80,6 +103,7 @@ def audit_skill(path: str) -> dict:
     if isinstance(checked, dict):
         return checked
     data = to_dict(audit_target(str(checked)))
+    data["blind_spots"] = _mark_blind_spots(data["blind_spots"])
     for finding in data["findings"]:
         # Snippets are verbatim quotes from the audited package.
         finding["untrusted_data"] = True
@@ -120,7 +144,7 @@ def audit_summary(path: str) -> dict:
         "summary": summary,
         "counts": counts,
         "files_scanned": result.files_scanned,
-        "blind_spots": result.blind_spots,
+        "blind_spots": _mark_blind_spots(result.blind_spots),
         "incomplete_reasons": result.incomplete_reasons,
     })
 

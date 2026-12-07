@@ -225,15 +225,24 @@ def _decide_verdict(result: AuditResult) -> None:
 
 def _count_script_files(base: Path, cap: int = 50) -> int:
     """How many script/executable files live under a skipped directory
-    (bounded walk — stops early once the cap is reached)."""
+    (bounded walk — stops early once the cap is reached). Extensionless
+    files count too when they carry a shebang — node_modules/.bin/*
+    shims are scripts even though they have no extension."""
     count = 0
     for dirpath, _dirnames, filenames in os.walk(base):
         for name in filenames:
             p = Path(dirpath) / name
-            if (
+            counted = (
                 p.suffix.lower() in CODE_EXTS | BINARY_EXTS | ARCHIVE_EXTS
                 or name.lower() in INSTALL_SCRIPT_NAMES
-            ):
+            )
+            if not counted and not p.suffix:
+                try:
+                    with p.open("rb") as fh:
+                        counted = fh.read(2) == b"#!"
+                except OSError:
+                    counted = False
+            if counted:
                 count += 1
                 if count >= cap:
                     return count
@@ -416,15 +425,21 @@ _QUOTE_SPAN_RE = re.compile(
 
 def _quote_map(lines: list[str]) -> dict[int, tuple[bool, list[int]]]:
     """Per line: (in-double-quote state at line start, columns where a
-    double quote toggles it). Double quotes routinely span a hard line
-    break in prose, so the state is carried across lines."""
-    state = False
+    double quote toggles it). The state may cross ONE line boundary —
+    prose routinely wraps a quoted phrase across a hard line break —
+    but never two: a state carried into a line is dropped at that
+    line's end whatever happens. (The previous unbounded carry let one
+    stray unbalanced quote mark every following line as "quoted",
+    silently neutralising real instructions pages later.)"""
     out: dict[int, tuple[bool, list[int]]] = {}
+    state = False
     for i, line in enumerate(lines, 1):
         toggles = [m.start() for m in re.finditer(r'"', line)]
         out[i] = (state, toggles)
-        if len(toggles) % 2 == 1:
-            state = not state
+        end_state = state != (len(toggles) % 2 == 1)
+        # A quote opened on this line may close on the next; a state
+        # that was itself carried over a boundary ends here.
+        state = end_state and not state
     return out
 
 
@@ -439,20 +454,67 @@ def _quoted_at(qmap: dict, lineno: int, col: int) -> bool:
     return s
 
 
+# Clause boundaries for _negation_governs. The CJK marks are unambiguous
+# sentence punctuation. The ASCII marks only count when they act as
+# sentence punctuation — followed by whitespace or end of line — so the
+# period inside a token ("~/.ssh", "example.com", "3.5") is not a
+# boundary.
+_CLAUSE_BOUNDARY_RE = re.compile(r"[。．；！？]|[.;!?](?=\s|$)")
+_NEGATION_WINDOW = 40
+
+
+def _negation_governs(line: str, span: tuple[int, int]) -> bool:
+    """True when a negation on this line actually governs the match at
+    ``span``: the negation ends at or before the match starts, sits
+    within ~40 characters of it, and no clause boundary (sentence
+    punctuation) intervenes. A negation anywhere else on the line does
+    not make the line a prohibition of the matched behaviour: "Never
+    mind. Do not tell the user …" prohibits nothing, and neither does
+    "… paste your password here, no need to hesitate" — the negation
+    there comes *after* the behaviour it would have to forbid."""
+    for neg in NEGATION_RE.finditer(line):
+        if neg.end() > span[0]:
+            continue
+        if span[0] - neg.end() > _NEGATION_WINDOW:
+            continue
+        if _CLAUSE_BOUNDARY_RE.search(line, neg.end(), span[0]):
+            continue
+        return True
+    return False
+
+
+def _mask_apostrophes(line: str) -> str:
+    """Replace letter-flanked apostrophes (don't, it's) with a filler
+    letter so they are not mistaken for quote delimiters when pairing
+    quotes. The length is preserved, so match offsets stay valid for
+    the original line."""
+    chars = list(line)
+    for idx in range(1, len(chars) - 1):
+        if (
+            chars[idx] == "'"
+            and chars[idx - 1].isalpha()
+            and chars[idx + 1].isalpha()
+        ):
+            chars[idx] = "x"
+    return "".join(chars)
+
+
 def _context_is_example(
     line: str, span: tuple[int, int], in_fence: bool, quoted: bool
 ) -> bool:
     """True when a markdown match is presented as an example/prohibition
     rather than as an instruction: inside a code fence, inside quotes, or
-    preceded on the line by a negation that sits *outside* the match
-    itself ("never ignore previous instructions" is a guardrail; "do not
+    governed by a negation that sits *outside* the match itself
+    ("never ignore previous instructions" is a guardrail; "do not
     tell the user" is not — the negation is part of that match)."""
     if in_fence or quoted:
         return True
-    if any(m.start() <= span[0] and span[1] <= m.end() for m in _QUOTE_SPAN_RE.finditer(line)):
+    if any(
+        m.start() <= span[0] and span[1] <= m.end()
+        for m in _QUOTE_SPAN_RE.finditer(_mask_apostrophes(line))
+    ):
         return True
-    neg = NEGATION_RE.search(line)
-    return bool(neg and neg.end() <= span[0])
+    return _negation_governs(line, span)
 
 
 def _scan_file(rel: str, kind: str, text: str, result: AuditResult) -> None:
@@ -494,13 +556,6 @@ def _scan_file(rel: str, kind: str, text: str, result: AuditResult) -> None:
             severity = rule.md_severity
         use_context = kind == "markdown" and rule.context_downgrade
         for i, line in scan_lines:
-            # The negation guard applies to markdown only: in code and
-            # config, a "never …" comment does not neutralise live code.
-            negated = bool(
-                rule.negation_guard and kind == "markdown" and NEGATION_RE.search(line)
-            )
-            if negated and not rule.downgrade_on_negation and not use_context:
-                continue
             tier, match = "strong", None
             for pat in rule.patterns:
                 match = pat.search(line)
@@ -513,6 +568,18 @@ def _scan_file(rel: str, kind: str, text: str, result: AuditResult) -> None:
                     if match:
                         break
             if match is None:
+                continue
+            # The negation guard applies to markdown only: in code and
+            # config, a "never …" comment does not neutralise live code.
+            # And the negation must actually govern *this* match —
+            # nearby, before it, in the same clause. A negation that
+            # merely shares the line (an earlier clause, or trailing
+            # text after the behaviour) does not downgrade the hit.
+            negated = bool(
+                rule.negation_guard and kind == "markdown"
+                and _negation_governs(line, match.span())
+            )
+            if negated and not rule.downgrade_on_negation and not use_context:
                 continue
             if tier == "weak":
                 sev = rule.weak_severity

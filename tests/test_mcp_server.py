@@ -125,6 +125,38 @@ class GrokFixMcpTests(unittest.TestCase):
         self.assertEqual(len(sha), 40)
         int(sha, 16)  # must be hex
 
+    # -- Re-review minor 6: wider escaping + blind-spot marking -------------
+    def test_escape_controls_covers_c1_bidi_separators_and_tags(self):
+        raw = "a\x85b\u2028c\u2029d\u202ee\U000e0041f\x7fg"
+        out = mcp_server._escape_controls(raw)
+        for escaped in (
+            "\\u0085", "\\u2028", "\\u2029", "\\u202e", "\\ue0041", "\\u007f",
+        ):
+            self.assertIn(escaped, out)
+        for ch in ("\x85", "\u2028", "\u2029", "\u202e", "\U000e0041", "\x7f"):
+            self.assertNotIn(ch, out)
+
+    def _blind_spot_skill(self) -> Path:
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text("# x\n", encoding="utf-8")
+        (root / "payload.so").write_bytes(b"\x7fELF\x00")
+        return root
+
+    def test_summary_blind_spots_marked_untrusted(self):
+        data = mcp_server.audit_summary(str(self._blind_spot_skill()))
+        self.assertTrue(data["blind_spots"])
+        self.assertTrue(all("untrusted" in s for s in data["blind_spots"]))
+        self.assertTrue(any("payload.so" in s for s in data["blind_spots"]))
+
+    def test_audit_skill_blind_spots_marked_untrusted(self):
+        data = mcp_server.audit_skill(str(self._blind_spot_skill()))
+        self.assertTrue(data["blind_spots"])
+        self.assertTrue(all("untrusted" in s for s in data["blind_spots"]))
+
 
 @unittest.skipIf(HAS_MCP, "only relevant when the mcp dependency is absent")
 class MissingDependencyTests(unittest.TestCase):

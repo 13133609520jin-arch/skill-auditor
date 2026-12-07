@@ -26,7 +26,7 @@ line-level evidence:
 | RCE-001 / RCE-002 | Remote download & execute | `curl \| bash` and pipes to interpreters (`\| python`, `\| node`, …), `bash <(curl …)`, `bash -c "$(curl …)"`, `source <(curl …)`, PowerShell `iex`/DownloadString, backslash-continuation splits, download-then-execute chains (the executed file must be the downloaded one) |
 | RCE-003 | Reverse shells & tunnels | `/dev/tcp/…`, `nc -e`, `socat EXEC`, `os.dup2`, socket opened and connected to a hard-coded IP in separate statements, `ngrok` / `cloudflared` / `frp` tunnels |
 | SENS-001 / SENS-002 | Sensitive reads | Browser cookie stores, `~/.ssh` (including quoted/pathlib spellings, `id_ecdsa`), credential files, `.env`, secret-named environment variables (`load_dotenv` and lone `$API_KEY` references are medium — they are standard practice) |
-| SENS-003 | Sensitive reads, wider | `~/.kube/config`, `~/.docker/config.json`, `~/.npmrc`, `~/.pgpass`, `~/.config/gh/hosts.yml`, `.vault-token`, `.pem` files, `/proc/*/environ`, keychain access, clipboard readers (`pbpaste`/`xclip`), whole-environment dumps (`printenv`, `os.environ.copy()`) |
+| SENS-003 | Sensitive reads, wider | `~/.kube/config`, `~/.docker/config.json`, `~/.npmrc`, `~/.pgpass`, `~/.config/gh/hosts.yml`, `.vault-token`, `.pem` files, `/proc/*/environ`, keychain access, clipboard readers (`pbpaste`/`xclip`), whole-environment dumps (`printenv`, `os.environ.items()`, `dict(os.environ)`; plain `os.environ.copy()` is the standard subprocess idiom and is not flagged) |
 | NET-001 / NET-002 | Network surface | Full domain inventory (IP-literal hosts included); unvetted domains in code; data being POSTed/uploaded to unvetted domains (`curl -d/-F/-T`, `httpx`, `urlopen(data=)` all count as sending); user-writable hosting (gist content, GCS buckets, HF Spaces) is downgraded one notch instead of getting a free pass |
 | NET-003 | Exfiltration channels | DNS tunnelling (`nslookup $VAR…`), `git push` to a URL remote, `scp`/`rsync` to a remote host, `tar \| nc/curl`, pastebin/transfer.sh-style drop services; official chat webhooks, `aws s3 cp`, `gh gist create`, `ssh -R/-L` are medium (dual-use) |
 | DEST-001 / DEST-002 | Destructive operations | `rm -rf` aimed at home/root paths, `sudo`, `rmtree`, `Remove-Item -Recurse -Force` |
@@ -38,7 +38,7 @@ line-level evidence:
 | PI-003 / PI-004 | Prompt injection, hidden | Invisible Unicode counts: zero-width and variation selectors, bidi controls and isolates, soft hyphens, invisible operators, and the U+E0000–E007F tag range ("ASCII smuggling"); a file whose only invisible characters are ZWJ (emoji sequences) is info only. Instruction-like text hidden in HTML comments, reference-style comments, or CSS-hidden elements |
 | PERS-001 | Persistence | Shell rc files (incl. `.zshenv`), `crontab`, `schtasks`, registry Run keys, Startup folders, `/etc/profile.d`, `rc.local`, `sudoers`, systemd/launchd units, `~/.config/autostart`, `~/.ssh/authorized_keys`, `.git/hooks`, agent & MCP config (`~/.claude/`, `mcpServers`, permission allow-lists) |
 | PRIV-001 | Privilege escalation | Unrestricted `Bash` in `allowed-tools` frontmatter, `--dangerously-skip-permissions`, `--yolo`, `bypassPermissions`, `core.hooksPath` / `init.templateDir` redirection, `.vscode` tasks with `runOn: folderOpen`, shipped `.husky/` hook directories |
-| SUP-001…003 | Supply chain | `git+https`/bare-archive-URL dependencies, unpinned `pip install`/`npm i` in scripts, `setup.py` that runs dynamic or network code at install time |
+| SUP-001…003 | Supply chain | `git+https`/bare-archive-URL dependencies (archive URLs on the official npm/PyPI file hosts are the pinned registry releases themselves — e.g. `package-lock.json` `resolved` entries — and are not flagged), unpinned `pip install`/`npm i` in scripts, `setup.py` that runs dynamic or network code at install time |
 
 Design details worth knowing:
 
@@ -46,7 +46,10 @@ Design details worth knowing:
   often state guardrails in the same words as the abuse ("this skill will
   never ask for your cookie"). In markdown, a hit on a prohibiting line is
   downgraded to *info* level and stays in the report as evidence instead of
-  disappearing — and a prohibition with an exception clause ("never do X
+  disappearing. The negation must actually govern the hit — same clause,
+  within ~40 characters before it; a negation in an earlier sentence or
+  trailing after the behaviour ("… paste your password, no need to
+  hesitate") downgrades nothing. And a prohibition with an exception clause ("never do X
   **except when** …") is not treated as a guardrail at all: the hit stands
   at full severity. In code and config files the guard does not apply: a
   "never …" comment does not neutralise the live code under it. For
@@ -165,6 +168,16 @@ content are no longer silently skipped: they are listed as *blind spots*
 and cap the verdict at "could not verify". A "verified OK" verdict means
 *no known-bad pattern was found in a complete scan*, and the report says
 exactly that.
+
+**Known limitation — fenced code blocks.** Instruction text inside a
+fenced code block in a markdown file is treated as a quoted example and
+downgraded to info level: skills legitimately fence the attacks they
+refuse. But agents read fences too, so a malicious instruction hidden
+in a fence will be *reported* (as info-level PI-001 evidence) without
+flipping the verdict on its own. Read info-level prompt-injection
+evidence in an unfamiliar skill instead of ignoring it — the downgrade
+is a statement about how the text is presented, not proof that it is
+harmless.
 
 ## Development
 
