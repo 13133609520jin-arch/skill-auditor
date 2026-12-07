@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test — clean sample must pass (exit 0)
+        run: python -m skill_auditor samples/clean-skill > /dev/null
+      - name: Smoke test — dangerous sample must be flagged (exit 1)
+        run: |
+          if python -m skill_auditor samples/remote-exec-skill > /dev/null; then
+            echo "ERROR: remote-exec sample was not flagged"
+            exit 1
+          fi
