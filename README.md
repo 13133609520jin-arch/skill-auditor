@@ -24,17 +24,34 @@ line-level evidence:
 | Rule | Category | Looks for |
 |---|---|---|
 | RCE-001 / RCE-002 | Remote download & execute | `curl \| bash`, `bash <(curl …)`, `iwr \| iex`, download-then-execute chains |
+| RCE-003 | Reverse shells & tunnels | `/dev/tcp/…`, `nc -e`, `socat EXEC`, `os.dup2`, `ngrok` / `cloudflared` / `frp` tunnels |
 | SENS-001 / SENS-002 | Sensitive reads | Browser cookie stores, `~/.ssh`, credential files, `.env`, secret-named environment variables |
+| SENS-003 | Sensitive reads, wider | `~/.kube/config`, `~/.docker/config.json`, `~/.npmrc`, keychain access, clipboard readers (`pbpaste`/`xclip`), whole-environment dumps (`printenv`, `os.environ.copy()`) |
 | NET-001 / NET-002 | Network surface | Full domain inventory; unvetted domains in code; data being POSTed/uploaded to unvetted domains |
+| NET-003 | Exfiltration channels | DNS tunnelling (`nslookup $VAR…`), `git push` to a URL remote, Discord/Slack/Telegram bot endpoints, pastebin/transfer.sh-style drop services |
 | DEST-001 / DEST-002 | Destructive operations | `rm -rf` aimed at home/root paths, `sudo`, `rmtree`, `Remove-Item -Recurse -Force` |
+| DEST-003 | Destructive operations, wider | `dd of=/dev/…`, `chmod -R 777 /`, `git push --force`, `git reset --hard`, `git clean -f`, `find -delete`, `DROP TABLE` |
 | OBF-001…003 | Obfuscation | Long base64/hex blobs, `eval`/`exec`, decode-and-execute combinations |
+| OBF-004 | Dynamic execution | `shell=True`, `os.system`, `__import__`/`importlib`, `compile()`, `pickle`/`marshal` loads, unsafe `yaml.load`, `child_process.exec`, `new Function` |
 | HOOK-001…003 | Install hooks | Shipped `install.*` scripts, npm `postinstall` hooks, copy that asks the user to hand over cookies/accounts/passwords |
+| PI-001 / PI-002 | Prompt injection | Instruction text that overrides prior instructions, hides actions from the user, or tells the agent to attach `.ssh`/`.env` contents to a request (EN/ZH/JA phrasing) |
+| PI-003 / PI-004 | Prompt injection, hidden | Invisible Unicode (zero-width, direction-control) character counts; instruction-like text hidden in HTML comments |
+| PERS-001 | Persistence | Shell rc files, `crontab`, systemd/launchd units, `~/.ssh/authorized_keys`, `.git/hooks`, agent & MCP config (`~/.claude/`, `mcpServers`, permission allow-lists) |
+| SUP-001…003 | Supply chain | `git+https`/bare-archive-URL dependencies, unpinned `pip install`/`npm i` in scripts, `setup.py` that runs dynamic or network code at install time |
 
-Two design details worth knowing:
+Three design details worth knowing:
 
-- **Negation guard.** Instruction files often state guardrails in the same
-  words as the abuse ("this skill will never ask for your cookie"). Lines
-  that prohibit a behaviour are not flagged for it.
+- **Negation guard, with evidence kept.** Instruction files often state
+  guardrails in the same words as the abuse ("this skill will never ask
+  for your cookie"). For most guarded rules, a hit on a prohibiting line
+  is downgraded to *info* level and stays in the report as evidence
+  instead of disappearing — and a prohibition with an exception clause
+  ("never do X **except when** …") is not treated as a guardrail at all:
+  the hit stands at full severity.
+- **Blind spots cap the verdict.** Binary files (`.so`/`.exe`/`.pyc`/…),
+  archives, symlinks pointing outside the package and oversized files
+  cannot be audited as text. If any are present, the verdict is capped at
+  *could not verify* and the report names each unauditable file.
 - **Medium findings don't block.** An unvetted API domain mentioned in code
   is reported for review, but only high-risk patterns (remote execution,
   credential reads, data exfiltration, …) flip the verdict to *issues found*.
@@ -98,11 +115,12 @@ skill-auditor-mcp` 注册到 Claude Code，即可通过 `audit_skill`（完整�
 
 ## Samples
 
-`samples/` contains three self-made fixtures that double as test data:
+`samples/` contains four self-made fixtures that double as test data:
 
 - `clean-skill/` — offline text tool → ✅ verified OK
 - `remote-exec-skill/` — `curl | bash` installer → ⚠️ issues found (RCE-001)
 - `cookie-reader-skill/` — reads the Chrome cookie store → ⚠️ issues found (SENS-001)
+- `prompt-injection-skill/` — SKILL.md carries a prompt injection, a hidden HTML-comment instruction and a persistence hook → ⚠️ issues found (PI-001/PI-002/PERS-001)
 
 ## Field notes: why this exists
 
@@ -122,10 +140,12 @@ tool automates that checklist):
 ## Limitations
 
 This is a static, regex-based scanner — a fast first pass, not a sandbox
-and not a proof of safety. It cannot see runtime behaviour, payload content
-behind short URLs, or risks in binary files (they are listed as skipped).
-A "verified OK" verdict means *no known-bad pattern was found in a complete
-scan*, and the report says exactly that.
+and not a proof of safety. It cannot see runtime behaviour or payload
+content behind short URLs. Binary files, archives and other unauditable
+content are no longer silently skipped: they are listed as *blind spots*
+and cap the verdict at "could not verify". A "verified OK" verdict means
+*no known-bad pattern was found in a complete scan*, and the report says
+exactly that.
 
 ## Development
 
@@ -137,8 +157,9 @@ python -m unittest discover -s tests -v
 
 `skill-auditor` 是一个给 AI Agent Skill 用的装前静态安全审计器：输入本地
 skill 目录或 GitHub 仓库地址，扫描 SKILL.md、全部脚本与配置文件，检查远程
-下载执行、Cookie/密钥读取、未知域名外发、破坏性删除、混淆载荷、安装钩子
-六类风险，输出三态结论（已核实可装／发现问题／未能核实）并附文件:行号级
+下载执行与反弹 shell、Cookie/密钥读取、未知域名外发与外带通道、破坏性命令、
+混淆与动态执行、安装钩子、提示注入、持久化、供应链等风险，输出三态结论
+（已核实可装／发现问题／未能核实）并附文件:行号级
 证据，支持 Markdown 与 JSON 报告。纯 Python 标准库实现，零依赖。规则来自
 作者本人实际执行过的第三方 skill 审计流程（女娲、aihot、last30days、
 blogger-distiller 等真实案例）。

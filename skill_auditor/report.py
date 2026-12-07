@@ -14,6 +14,7 @@ def to_dict(result: AuditResult) -> dict:
         "verdict_label": result.verdict_label,
         "files_scanned": result.files_scanned,
         "files_skipped": result.files_skipped,
+        "blind_spots": result.blind_spots,
         "incomplete_reasons": result.incomplete_reasons,
         "findings": [asdict(f) for f in result.findings],
         "domains": {
@@ -42,9 +43,10 @@ def to_markdown(result: AuditResult) -> str:
     highs = [f for f in result.findings if f.severity == "high"]
     meds = [f for f in result.findings if f.severity == "medium"]
     lows = [f for f in result.findings if f.severity == "low"]
+    infos = [f for f in result.findings if f.severity == "info"]
     out.append(
         f"- **Findings:** {len(result.findings)} "
-        f"(high: {len(highs)}, medium: {len(meds)}, low: {len(lows)})"
+        f"(high: {len(highs)}, medium: {len(meds)}, low: {len(lows)}, info: {len(infos)})"
     )
     out.append("")
 
@@ -53,6 +55,18 @@ def to_markdown(result: AuditResult) -> str:
         out.append("")
         for reason in result.incomplete_reasons:
             out.append(f"- {reason}")
+        out.append("")
+
+    if result.blind_spots:
+        out.append("## Blind spots — files that could not be audited")
+        out.append("")
+        out.append(
+            "The verdict is capped at *could not verify* while any of these "
+            "remain unexamined:"
+        )
+        out.append("")
+        for spot in result.blind_spots:
+            out.append(f"- {spot}")
         out.append("")
 
     if result.findings:
