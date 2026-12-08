@@ -1,5 +1,7 @@
 # skill-auditor
 
+**English** | [日本語](README.ja.md)
+
 **A static, pre-install security auditor for AI agent skills.**
 
 Agent skills (SKILL.md packages for Claude Code, Codex, Cursor and friends)
